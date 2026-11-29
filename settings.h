@@ -6,7 +6,7 @@
 
 static const wchar_t* kSetClass = L"QuickPaletteSettings";
 static const wchar_t* kPageClass = L"QuickPaletteSettingsPage";
-static HWND g_sw = nullptr, g_swTab = nullptr, g_swPage[6] = {};
+static HWND g_sw = nullptr, g_swTab = nullptr, g_swPage[5] = {};
 static HFONT g_fCtl = nullptr;
 static WNDPROC g_oldHot = nullptr;
 
@@ -59,7 +59,7 @@ static SField g_sf[] = {
     { 0, FT_CHECK, L"startup", L"Start with Windows (waits about 45 s, low priority)", L"0", nullptr, 0, nullptr },
     { 0, FT_CHECK, L"hide_on_focus_loss", L"Close the palette when I click somewhere else", L"1", nullptr, 0, nullptr },
     { 0, FT_CHECK, L"at_cursor", L"Open at the mouse pointer (instead of the screen center)", L"0", nullptr, 0, nullptr },
-    { 0, FT_CHECK, L"animations", L"Animations (quick fade, smooth highlight)", L"1", nullptr, 0, nullptr },
+    { 0, FT_COMBO, L"animations", L"Animations (auto = off on small / older PCs)", L"auto", L"auto|on|off", 0, nullptr },
     { 0, FT_CHECK, L"show_recent", L"Show pinned and most-used items when the box is empty", L"1", nullptr, 0, nullptr },
     { 0, FT_EDIT, L"recent_count", L"How many most-used items to show", L"6", nullptr, 0, nullptr },
     { 0, FT_EDIT, L"apps_limit", L"Most app results shown", L"6", nullptr, 0, nullptr },
@@ -90,24 +90,9 @@ static SField g_sf[] = {
     { 4, FT_EDIT, L"note_font_size", L"Note font size", L"15", nullptr, 0, nullptr },
     { 4, FT_EDIT, L"note_width", L"Note window width", L"1000", nullptr, 0, nullptr },
     { 4, FT_EDIT, L"note_height", L"Note window height", L"680", nullptr, 0, nullptr },
-    // 5 Browser
-    { 5, FT_EDIT, L"web_trigger", L"Word that starts a browser search", L"w", nullptr, 0, nullptr },
-    { 5, FT_COMBO, L"web_search", L"Search engine for words typed in the browser",
-      L"https://www.google.com/search?q={q}", L"https://www.google.com/search?q={q}|https://duckduckgo.com/?q={q}|https://www.bing.com/search?q={q}|https://search.brave.com/search?q={q}", 0, nullptr },
-    { 5, FT_COMBO, L"url_open", L"A typed web address opens in (builtin = built-in browser, system = default browser)", L"builtin", L"builtin|system", 0, nullptr },
-    { 5, FT_CHECK, L"web_https_only", L"HTTPS only (plain http is upgraded)", L"1", nullptr, 0, nullptr },
-    { 5, FT_CHECK, L"web_block_downloads", L"Block downloads in the built-in browser", L"1", nullptr, 0, nullptr },
-    { 5, FT_CHECK, L"web_private", L"Private: nothing is kept after the browser closes", L"1", nullptr, 0, nullptr },
-    { 5, FT_CHECK, L"web_lowram", L"Low-RAM mode (fewer processes, weaker isolation)", L"0", nullptr, 0, nullptr },
-    { 5, FT_EDIT, L"web_keepalive", L"Seconds the browser stays warm after closing (faster reopening)", L"60", nullptr, 0, nullptr },
-    { 5, FT_EDIT, L"web_width", L"Browser window width", L"1100", nullptr, 0, nullptr },
-    { 5, FT_EDIT, L"web_height", L"Browser window height", L"720", nullptr, 0, nullptr },
-    { 5, FT_LIST, L"web_bookmark", L"Bookmarks shown after 'w ': Name|address", L"", nullptr, 4, nullptr },
-    { 5, FT_LIST, L"web_block", L"Extra domains to block", L"", nullptr, 2, nullptr },
-    { 5, FT_LIST, L"web_extension", L"Extension folders (for example an unzipped uBlock Origin Lite)", L"", nullptr, 2, nullptr },
 };
 static const int kSfN = (int)(sizeof(g_sf) / sizeof(g_sf[0]));
-static const wchar_t* kTabNames[6] = { L"General", L"Appearance", L"Files", L"Searches and commands", L"Notes", L"Browser" };
+static const wchar_t* kTabNames[5] = { L"General", L"Appearance", L"Files", L"Searches and commands", L"Notes" };
 static const wchar_t* kQfIds[] = { L"docs", L"downloads", L"desktop", L"pictures", L"music", L"videos", L"recyclebin", L"thispc", L"startupfolder", L"appdata", L"temp" };
 static const wchar_t* kQfNames[] = { L"Documents", L"Downloads", L"Desktop", L"Pictures", L"Music", L"Videos", L"Recycle Bin", L"This PC", L"Startup folder", L"AppData", L"Temp" };
 static const int kQfN = 11;
@@ -158,8 +143,8 @@ static void SettingsLoad() {
             case FT_EDIT: case FT_HOTKEY: SetWindowTextW(f.hw, CfgGet(key, f.def).c_str()); break;
             case FT_COMBO: {
                 wstring v = CfgGet(key, f.def);
-                if (key == L"web_search") SetWindowTextW(f.hw, v.c_str());
-                else {
+                if (key == L"animations") v = (v == L"1") ? L"on" : (v == L"0") ? L"off" : v;
+                {
                     LRESULT i = SendMessageW(f.hw, CB_FINDSTRINGEXACT, (WPARAM)-1, (LPARAM)v.c_str());
                     if (i == CB_ERR) i = SendMessageW(f.hw, CB_ADDSTRING, 0, (LPARAM)v.c_str());
                     SendMessageW(f.hw, CB_SETCURSEL, (WPARAM)i, 0);
@@ -205,7 +190,7 @@ static void SettingsSave() {
     CfgWrite(ch);
 
     LoadConfig(); SyncStartup(); RegisterHotkey();
-    g_catalogDirty = true; g_blockInit = false; g_lastCfgCheck = 0;
+    g_catalogDirty = true; g_lastCfgCheck = 0;
     FreeFiles(); StartFilesThread();
 }
 
@@ -230,7 +215,7 @@ static void AddFolderDialog() {
 
 // ------------------------------------------------------------------ window
 static void ShowPage(int i) {
-    for (int k = 0; k < 6; k++) if (g_swPage[k]) ShowWindow(g_swPage[k], k == i ? SW_SHOW : SW_HIDE);
+    for (int k = 0; k < 5; k++) if (g_swPage[k]) ShowWindow(g_swPage[k], k == i ? SW_SHOW : SW_HIDE);
 }
 
 static HWND MakeCtl(HWND parent, const wchar_t* cls, const wchar_t* text, DWORD style, DWORD ex, int x, int y, int w, int h, int id) {
@@ -260,7 +245,7 @@ static void BuildPage(int tab, HWND page, int pw) {
             }
             case FT_COMBO: {
                 MakeCtl(page, L"STATIC", f.label, SS_LEFT | SS_NOPREFIX, 0, lx, y + px(3), px(310), px(40), 0);
-                bool editable = wcscmp(f.key, L"web_search") == 0;
+                bool editable = false;
                 f.hw = MakeCtl(page, L"COMBOBOX", L"", WS_TABSTOP | WS_VSCROLL | (editable ? CBS_DROPDOWN | CBS_AUTOHSCROLL : CBS_DROPDOWNLIST), 0, ex, y, ew, px(220), id);
                 for (auto& p : Split(f.presets, L'|')) SendMessageW(f.hw, CB_ADDSTRING, 0, (LPARAM)p.c_str());
                 y += px(38);
@@ -316,7 +301,7 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         case WM_DESTROY:
             for (auto& f : g_sf) f.hw = nullptr;
             for (int i = 0; i < kQfN; i++) g_qfBox[i] = nullptr;
-            for (int k = 0; k < 6; k++) g_swPage[k] = nullptr;
+            for (int k = 0; k < 5; k++) g_swPage[k] = nullptr;
             g_swTab = nullptr; g_sw = nullptr;
             if (g_fCtl) { DeleteObject(g_fCtl); g_fCtl = nullptr; }
             return 0;
@@ -365,14 +350,14 @@ static void OpenSettingsWindow() {
 
     g_swTab = CreateWindowExW(0, WC_TABCONTROLW, L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, px(10), px(10), cw - px(20), ch - px(10) - bottom, g_sw, nullptr, g_inst, nullptr);
     SendMessageW(g_swTab, WM_SETFONT, (WPARAM)g_fCtl, TRUE);
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 5; i++) {
         TCITEMW ti = {}; ti.mask = TCIF_TEXT; ti.pszText = (LPWSTR)kTabNames[i];
         SendMessageW(g_swTab, TCM_INSERTITEMW, (WPARAM)i, (LPARAM)&ti);
     }
     RECT pr = { 0, 0, cw - px(20), ch - px(10) - bottom };
     TabCtrl_AdjustRect(g_swTab, FALSE, &pr);
     int px0 = px(10) + pr.left, py0 = px(10) + pr.top, pw = pr.right - pr.left, ph = pr.bottom - pr.top;
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 5; i++) {
         g_swPage[i] = CreateWindowExW(0, kPageClass, L"", WS_CHILD | WS_CLIPCHILDREN, px0, py0, pw, ph, g_sw, nullptr, g_inst, nullptr);
         BuildPage(i, g_swPage[i], pw);
     }

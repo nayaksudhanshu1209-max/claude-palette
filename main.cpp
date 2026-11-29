@@ -38,15 +38,6 @@
 #pragma comment(lib, "uuid.lib")
 #pragma comment(lib, "powrprof.lib")
 #pragma comment(lib, "uxtheme.lib")
-#if __has_include(<WebView2.h>)   // only when the build step could fetch Microsoft's WebView2 SDK
-#include <wrl.h>
-#include <WebView2.h>
-#include <WebView2EnvironmentOptions.h>
-#define QP_WEBVIEW 1
-#pragma comment(lib, "version.lib")
-#pragma comment(lib, "oleaut32.lib")
-#pragma comment(lib, "runtimeobject.lib")
-#endif
 
 using std::wstring;
 using std::vector;
@@ -54,7 +45,7 @@ using std::vector;
 // ------------------------------------------------------------------ types
 enum Cat { C_APP, C_SET, C_CMD, C_CALC, C_OPEN, C_WEB, C_BANG, C_FILE, C_SNIP, C_COUNT };
 enum Kind { K_NONE, K_OPEN, K_APP, K_LOCK, K_RECYCLE, K_QUIT, K_EDITCFG, K_RELOAD, K_UNHIDE, K_EDITHIDDEN, K_COPY, K_CFGDIR,
-            K_SHUTDOWN, K_RESTART, K_LOGOFF, K_SLEEP, K_STARTUP_ON, K_STARTUP_OFF, K_REINDEX, K_NOTE, K_TIMER, K_TIMEROFF, K_NOTEADD, K_CFG, K_BROWSE, K_WEBCLEAR, K_SETTINGS };
+            K_SHUTDOWN, K_RESTART, K_LOGOFF, K_SLEEP, K_STARTUP_ON, K_STARTUP_OFF, K_REINDEX, K_NOTE, K_TIMER, K_TIMEROFF, K_NOTEADD, K_CFG, K_SETTINGS };
 
 struct Item {
     wstring id, title, sub, tl, kl, group;
@@ -79,7 +70,7 @@ static HWND g_hwnd;
 static const wchar_t* kClass = L"QuickPaletteWnd";
 static const UINT WM_TRAY = WM_APP + 1, WM_APPS_READY = WM_APP + 2, WM_SHOWME = WM_APP + 3, WM_FILES_READY = WM_APP + 4;
 static UINT g_wmTaskbar;
-enum { T_BOOT = 1, T_TRIM = 2, T_AUTOSAVE = 3, T_FMT = 4, T_FREE = 5, T_ANIM = 6, T_SEL = 7, T_QUERY = 8, T_WIPE = 9, T_WEBFREE = 11, T_USAGE = 13, T_FMT2 = 14 };
+enum { T_BOOT = 1, T_TRIM = 2, T_AUTOSAVE = 3, T_FMT = 4, T_FREE = 5, T_ANIM = 6, T_SEL = 7, T_QUERY = 8, T_USAGE = 13, T_FMT2 = 14 };
 
 static wstring g_dir, g_cfgPath, g_usagePath, g_hiddenPath, g_appsPath, g_filesPath;
 static wstring g_hotkey = L"Ctrl+Space", g_defaultBang = L"g";
@@ -111,16 +102,8 @@ static int g_noteFontSize = 15, g_noteW = 1000, g_noteH = 680;
 static wstring g_themeMode = L"auto", g_noteFont = L"Segoe UI";
 static wstring g_fileSkip = L"node_modules|.git|$RECYCLE.BIN|System Volume Information";
 static bool g_animations = true;
+static int g_animMode = 2;   // 0 off, 1 on, 2 auto
 static wstring g_pinsPath;
-static wstring g_webTrigger = L"w", g_webSearchUrl = L"https://www.google.com/search?q={q}";
-static vector<wstring> g_webExt;
-static int g_webW = 1100, g_webH = 720;
-static bool g_webPrivate = true, g_webBlockDl = true, g_webHttpsOnly = true, g_webLowRam = false;
-static bool g_urlSystemFirst = false;   // typed web address: offer the default browser first (url_open=system)
-static int g_webKeepAlive = 60;   // seconds the browser stays warm after closing (instant reopen), then fully exits
-static vector<wstring> g_webBlock;
-struct WebMark { wstring name, url; };
-static vector<WebMark> g_webMarks;
 static std::unordered_set<wstring> g_pins;
 static vector<std::pair<wstring, wstring>> g_alias;   // extra search word -> item title
 struct TimerRec { UINT id; wstring label; };
@@ -247,15 +230,18 @@ static bool WriteFileUtf8(const wstring& path, const wstring& text) {   // write
     return MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
 }
 
-static void WipeDir(const wstring& dir) {   // delete a folder tree (used for browser data)
-    wstring d = dir + wstring(1, L'\0');
-    SHFILEOPSTRUCTW op = {};
-    op.wFunc = FO_DELETE; op.pFrom = d.c_str();
-    op.fFlags = FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT;
-    SHFileOperationW(&op);
-}
 
 // ------------------------------------------------------------------ config
+static bool EffectiveAnim(int mode) {
+    if (mode == 0) return false;
+    if (mode == 1) return true;
+    BOOL win = TRUE;
+    SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &win, 0);
+    MEMORYSTATUSEX ms = { sizeof ms };
+    GlobalMemoryStatusEx(&ms);
+    return win && ms.ullTotalPhys > 4800ULL * 1024 * 1024;   // 4 GB class PCs: no effects, the palette just appears
+}
+
 static void DefaultConfig() {
     WriteText(g_cfgPath,
         L"# Quick Palette settings. Save this file; changes load the next time you open the palette.\n"
@@ -313,35 +299,10 @@ static void DefaultConfig() {
         L"hide_on_focus_loss=1\n"
         L"apps_limit=6\n"
         L"other_limit=4\n"
-        L"animations=1\n"
+        L"# animations: auto (off on small / older PCs or when Windows animations are off), on, off\n"
+        L"animations=auto\n"
         L"# alias=word|Exact item title   e.g. alias=ps|PowerShell   (then typing  ps  finds PowerShell first)\n"
         L"# alias=ps|PowerShell\n"
-        L"\n"
-        L"# ---- Built-in web browser: type  w  and a space (needs the Microsoft Edge WebView2 Runtime) ----\n"
-        L"# There is no address bar: type  w  + space + a site or search words in the palette, press Enter.\n"
-        L"# The browser is just the page. Esc or Ctrl+W closes it, Alt+Left / Alt+Right go back / forward.\n"
-        L"web_trigger=w\n"
-        L"# used when you type words instead of a website address\n"
-        L"web_search=https://www.google.com/search?q={q}\n"
-        L"# only https pages (http is upgraded; sites without https show an error). 0 = allow plain http\n"
-        L"web_https_only=1\n"
-        L"# seconds the browser stays warm after you close it (instant reopen), then it exits completely and frees all RAM\n"
-        L"web_keepalive=60\n"
-        L"# a typed web address (like  animex.one/home ) opens in: builtin = the built-in browser, system = your default browser\n"
-        L"url_open=builtin\n"
-        L"# 1 = fewer browser processes and a smaller memory budget, but weaker isolation and slower heavy pages\n"
-        L"web_lowram=0\n"
-        L"# extra domains to block (ads/trackers are already blocked). e.g. web_block=annoying-ads.example\n"
-        L"# web_block=example-tracker.com\n"
-        L"# start-page tiles (up to 8): web_bookmark=Name|https://address\n"
-        L"# web_bookmark=News|https://news.google.com\n"
-        L"web_width=1100\n"
-        L"web_height=720\n"
-        L"# 1 = forget cookies/history/cache every time the browser closes (lightest, most private)\n"
-        L"web_private=1\n"
-        L"web_block_downloads=1\n"
-        L"# Optional extension: unzip e.g. the uBlock Origin Lite release and point to its folder (one line per extension).\n"
-        L"# web_extension=D:\\Extensions\\uBOLite\n"
         L"# theme: auto (follows Windows) / dark / light.  at_cursor: open at the mouse pointer instead of screen center.\n"
         L"\n"
         L"# Trigger of the bang used by the \"Search the web\" row\n"
@@ -353,7 +314,7 @@ static void DefaultConfig() {
         L"bang=yt|YouTube|https://www.youtube.com/results?search_query={q}\n"
         L"bang=gh|GitHub|https://github.com/search?q={q}\n"
         L"bang=so|Stack Overflow|https://stackoverflow.com/search?q={q}\n"
-        L"bang=wiki|Wikipedia|https://en.wikipedia.org/w/index.php?search={q}\n"
+        L"bang=w|Wikipedia|https://en.wikipedia.org/w/index.php?search={q}\n"
         L"bang=r|Reddit|https://www.reddit.com/search/?q={q}\n"
         L"bang=maps|Google Maps|https://www.google.com/maps/search/{q}\n"
         L"bang=a|Amazon|https://www.amazon.com/s?k={q}\n"
@@ -371,7 +332,7 @@ static void LoadConfig() {
     if (!PathFileExistsW(g_cfgPath.c_str())) { DefaultConfig(); g_firstRun = true; }
     vector<wstring> lines;
     ReadLines(g_cfgPath, lines);
-    g_bangs.clear(); g_cmds.clear(); g_folders.clear(); g_snippets.clear(); g_notes.clear(); g_alias.clear(); g_webExt.clear(); g_webBlock.clear(); g_webMarks.clear(); g_qfOn.clear(); g_qfAll = true; g_folderNone = false;
+    g_bangs.clear(); g_cmds.clear(); g_folders.clear(); g_snippets.clear(); g_notes.clear(); g_alias.clear(); g_qfOn.clear(); g_qfAll = true; g_folderNone = false;
     for (auto& raw : lines) {
         wstring l = Trim(raw);
         if (l.empty() || l[0] == L'#') continue;
@@ -403,23 +364,7 @@ static void LoadConfig() {
         else if (k == L"hide_on_focus_loss") g_hideOnFocusLoss = (v != L"0");
         else if (k == L"apps_limit") g_appsLimit = std::max(1, std::min(30, _wtoi(v.c_str())));
         else if (k == L"other_limit") g_otherLimit = std::max(1, std::min(30, _wtoi(v.c_str())));
-        else if (k == L"animations") g_animations = (v != L"0");
-        else if (k == L"web_trigger") g_webTrigger = v;
-        else if (k == L"web_search") { if (!v.empty()) g_webSearchUrl = v; }
-        else if (k == L"web_extension") { if (!v.empty()) g_webExt.push_back(v); }
-        else if (k == L"web_width") g_webW = std::max(560, std::min(2400, _wtoi(v.c_str())));
-        else if (k == L"web_height") g_webH = std::max(400, std::min(1600, _wtoi(v.c_str())));
-        else if (k == L"web_private") g_webPrivate = (v != L"0");
-        else if (k == L"web_https_only") g_webHttpsOnly = (v != L"0");
-        else if (k == L"web_lowram") g_webLowRam = (v == L"1");
-        else if (k == L"url_open") g_urlSystemFirst = (v == L"system");
-        else if (k == L"web_keepalive") g_webKeepAlive = std::max(0, std::min(600, _wtoi(v.c_str())));
-        else if (k == L"web_block") { if (!v.empty()) g_webBlock.push_back(v); }
-        else if (k == L"web_bookmark") {
-            size_t b = v.find(L'|');
-            if (b != wstring::npos && b > 0) g_webMarks.push_back({ Trim(v.substr(0, b)), Trim(v.substr(b + 1)) });
-        }
-        else if (k == L"web_block_downloads") g_webBlockDl = (v != L"0");
+        else if (k == L"animations") { wstring lv = lower(v); g_animMode = (lv == L"0" || lv == L"off") ? 0 : (lv == L"1" || lv == L"on") ? 1 : 2; }
         else if (k == L"alias") {
             size_t b = v.find(L'|');
             if (b != wstring::npos && b > 0) g_alias.push_back({ lower(Trim(v.substr(0, b))), lower(Trim(v.substr(b + 1))) });
@@ -444,12 +389,8 @@ static void LoadConfig() {
             if (p.size() >= 3) g_cmds.push_back({ Trim(p[0]), Trim(p[1]), Trim(p[2]), p.size() > 3 ? Trim(p[3]) : L"" });
         }
     }
+    g_animations = EffectiveAnim(g_animMode);
     if (g_notes.empty()) g_notes.push_back({ L"n", L"Notes", L"Documents\\QuickNotes.md" });
-    if (g_webMarks.empty()) {
-        g_webMarks = { { L"Google", L"https://www.google.com" }, { L"YouTube", L"https://www.youtube.com" }, { L"Gmail", L"https://mail.google.com" },
-                       { L"Maps", L"https://www.google.com/maps" }, { L"GitHub", L"https://github.com" }, { L"Wikipedia", L"https://en.wikipedia.org" },
-                       { L"Reddit", L"https://www.reddit.com" }, { L"News", L"https://news.google.com" } };
-    }
     g_cfgStamp = Stamp(g_cfgPath);
     g_catalogDirty = true;
 }
@@ -670,7 +611,6 @@ static void BuildCatalog() {
 
     Add(v, L"cmd:startup-on", L"Start with Windows: turn on", L"Launch Quick Palette at login (delayed, low priority)", L"startup autostart boot login", C_CMD, 0xE7E8, K_STARTUP_ON);
     Add(v, L"cmd:startup-off", L"Start with Windows: turn off", L"Stop launching at login", L"startup autostart boot login disable", C_CMD, 0xE7E8, K_STARTUP_OFF);
-    Add(v, L"cmd:webclear", L"Clear browser data", L"Delete the palette browser's cookies, cache and history", L"cookies cache history privacy web", C_CMD, 0xE74D, K_WEBCLEAR);
     Add(v, L"cmd:reindex", L"Rebuild file index", L"Re-scan the folders used by file search", L"files refresh update search", C_CMD, 0xE72C, K_REINDEX);
 
     // quick folders
@@ -718,14 +658,6 @@ static void BuildCatalog() {
         { L"anim-off", L"Animations: off", L"Instant, no effects", L"animations", L"0" },
         { L"footer-on", L"Footer hints: show", L"Key hints under the list", L"show_footer", L"1" },
         { L"footer-off", L"Footer hints: hide", L"Hide the key hints", L"show_footer", L"0" },
-        { L"web-google", L"Browser search: Google", L"Use Google for words typed in the browser", L"web_search", L"https://www.google.com/search?q={q}" },
-        { L"web-ddg", L"Browser search: DuckDuckGo", L"Use DuckDuckGo for words typed in the browser", L"web_search", L"https://duckduckgo.com/?q={q}" },
-        { L"web-bing", L"Browser search: Bing", L"Use Bing for words typed in the browser", L"web_search", L"https://www.bing.com/search?q={q}" },
-        { L"web-brave", L"Browser search: Brave", L"Use Brave Search for words typed in the browser", L"web_search", L"https://search.brave.com/search?q={q}" },
-        { L"web-lowram-on", L"Browser low-RAM mode: on", L"Fewer processes, smaller memory (less isolation)", L"web_lowram", L"1" },
-        { L"web-lowram-off", L"Browser low-RAM mode: off", L"Full process isolation (default)", L"web_lowram", L"0" },
-        { L"web-https-on", L"Browser HTTPS-only: on", L"Upgrade http to https, refuse plain http", L"web_https_only", L"1" },
-        { L"web-https-off", L"Browser HTTPS-only: off", L"Allow plain http pages", L"web_https_only", L"0" },
     };
     for (auto& t : tg) Add(v, wstring(L"cfg:") + t.id, t.title, t.sub, L"setting option preference customize appearance", C_CMD, 0xE713, K_CFG, t.key, t.val);
 
@@ -860,6 +792,11 @@ static void BuildOffsets(FilePool& p) {
     p.off.push_back(0);
     for (size_t i = 0; i + 1 < p.buf.size(); i++) if (p.buf[i] == L'\n') p.off.push_back((uint32_t)(i + 1));
 }
+static vector<uint32_t> g_fcIdx;   // files that matched the previous file search (typing more narrows this list instead of rescanning everything)
+static wstring g_fcQ;
+static size_t g_fcN = 0;
+static void ResetFileCandidates() { g_fcIdx.clear(); g_fcIdx.shrink_to_fit(); g_fcQ.clear(); g_fcN = 0; }
+
 static void EnsureFiles() {
     if (g_filesLoaded) return;
     g_filesLoaded = true;
@@ -873,8 +810,9 @@ static void EnsureFiles() {
     FilePool p; p.buf = std::move(txt);
     BuildOffsets(p);
     g_files = std::move(p);
+    ResetFileCandidates();
 }
-static void FreeFiles() { g_files = FilePool(); g_filesLoaded = false; }
+static void FreeFiles() { g_files = FilePool(); g_filesLoaded = false; ResetFileCandidates(); }
 
 struct ScanJob { vector<wstring> folders; int depth, max; vector<wstring> skip; bool hidden; wstring sig; };
 
@@ -1060,6 +998,17 @@ static bool CIContains(const wchar_t* h, size_t hn, const wstring& nd) {
     return false;
 }
 
+static bool CIPrefix(const wchar_t* h, size_t hn, size_t pos, const wstring& t) {
+    if (pos + t.size() > hn) return false;
+    for (size_t k = 0; k < t.size(); k++) if (LC(h[pos + k]) != t[k]) return false;
+    return true;
+}
+static int FastNameScore(const wchar_t* h, size_t hn, const wstring& t) {   // h = the file NAME only; no memory allocation
+    if (CIPrefix(h, hn, 0, t)) return hn == t.size() ? 100 : 85;
+    for (size_t i = 1; i + t.size() <= hn; i++) if (!iswalnum(h[i - 1]) && CIPrefix(h, hn, i, t)) return 70;
+    return 55;
+}
+
 static vector<Item> FileQuery(const wstring& text) {
     EnsureFiles();
     vector<Item> res;
@@ -1071,26 +1020,37 @@ static vector<Item> FileQuery(const wstring& text) {
         res.push_back(it);
     };
     if (toks.empty()) {
-        hint(L"Search your files", g_files.off.empty() ? L"Index is empty or still building \u00B7 set folder= lines in config.ini"
+        hint(L"Search your files", g_files.off.empty() ? L"Index is empty or still building \u00B7 set folder lines in Settings > Files"
                                                         : std::to_wstring(g_files.off.size()) + L" items indexed \u00B7 type part of a name");
         return res;
     }
+    size_t maxLen = 0;
+    for (auto& t : toks) maxLen = std::max(maxLen, t.size());
+    if (maxLen < 2) { hint(L"Keep typing\u2026", L"Two or more letters, then the search starts"); return res; }
+
+    size_t N = g_files.off.size();
+    bool narrow = !g_fcQ.empty() && g_fcN == N && ql.size() > g_fcQ.size() && ql.compare(0, g_fcQ.size(), g_fcQ) == 0;
     struct Sc { uint32_t idx; int s; };
     vector<Sc> c;
-    for (size_t i = 0; i < g_files.off.size(); i++) {
+    vector<uint32_t> pass;
+    auto consider = [&](uint32_t i) {
         std::wstring_view pv = g_files.at(i);
-        bool pass = true;
-        for (auto& t : toks) if (!CIContains(pv.data(), pv.size(), t)) { pass = false; break; }
-        if (!pass) continue;
+        for (auto& t : toks) if (!CIContains(pv.data(), pv.size(), t)) return;
+        pass.push_back(i);
         size_t end = pv.size();
         if (end && pv[end - 1] == L'\\') end--;
         size_t sl = end ? pv.rfind(L'\\', end - 1) : std::wstring_view::npos;
         size_t st = (sl == std::wstring_view::npos) ? 0 : sl + 1;
-        wstring name = lower(wstring(pv.substr(st, end - st)));
+        const wchar_t* nm = pv.data() + st;
+        size_t nn = end - st;
         int sum = 0;
-        for (auto& t : toks) { int x = ScoreOne(t, name, L"", nullptr); sum += x ? x : 15; }
-        c.push_back({ (uint32_t)i, sum / (int)toks.size() });
-    }
+        for (auto& t : toks) sum += CIContains(nm, nn, t) ? FastNameScore(nm, nn, t) : 15;
+        c.push_back({ i, sum / (int)toks.size() });
+    };
+    if (narrow) { for (uint32_t i : g_fcIdx) consider(i); }
+    else for (size_t i = 0; i < N; i++) consider((uint32_t)i);
+    g_fcIdx.swap(pass); g_fcQ = ql; g_fcN = N;
+
     size_t n = std::min<size_t>(c.size(), 12);
     std::partial_sort(c.begin(), c.begin() + n, c.end(), [](const Sc& a, const Sc& b) {
         if (a.s != b.s) return a.s > b.s;
@@ -1108,7 +1068,7 @@ static vector<Item> FileQuery(const wstring& text) {
         it.kind = K_OPEN; it.a = p; it.alt = p;
         res.push_back(it);
     }
-    if (res.empty()) hint(L"No files found", L"Only the folders listed in config.ini are indexed (default: Desktop, Documents, Downloads)");
+    if (res.empty()) hint(L"No files found", L"Only the folders listed in Settings > Files are searched");
     return res;
 }
 
@@ -1209,16 +1169,6 @@ static bool LooksLikeAddress(const wstring& in, wstring& url, bool permissive) {
     url = L"https://" + t;
     return true;
 }
-static bool WebIsAddress(const wstring& in, wstring& url) {   // true = a website address, false = search words (url = search URL)
-    wstring t = Trim(in);
-    for (auto& c : t) if (c == L'\r' || c == L'\n') c = L' ';
-    if (t.empty()) { url.clear(); return false; }
-    if (LooksLikeAddress(t, url, true)) return true;
-    url = ReplaceAll(g_webSearchUrl, L"{q}", UrlEncode(t));
-    return false;
-}
-static wstring WebNormalize(const wstring& in) { wstring u; WebIsAddress(in, u); return u; }
-
 static Item MakeBangItem(const Bang& b, const wstring& text, Cat cat) {
     Item it;
     it.cat = cat; it.group = CatName(cat); it.glyph = DefaultGlyph(cat); it.kind = K_OPEN;
@@ -1256,40 +1206,6 @@ static vector<Item> RunQueryImpl(const wstring& raw) {
     size_t lead = raw.find_first_not_of(L' ');
     wstring r2 = raw.substr(lead);
     size_t sp = r2.find(L' ');
-    if (!g_webTrigger.empty()) {   // "w github.com": offer the page + your bookmarks (the palette is the address bar)
-        wstring wt = lower(g_webTrigger);
-        bool exact = lower(q) == wt;
-        bool withText = sp != wstring::npos && sp > 0 && lower(r2.substr(0, sp)) == wt;
-        if (exact || withText) {
-            wstring rest = withText ? Trim(r2.substr(sp + 1)) : L"";
-            if (!rest.empty()) {
-                wstring url;
-                bool addr = WebIsAddress(rest, url);
-                Item it; it.cat = C_WEB; it.group = L"Browser"; it.glyph = 0xE774;
-                it.title = addr ? L"Open " + rest : L"Search the web for \u201C" + rest + L"\u201D";
-                it.sub = addr ? url : L"Opens in the built-in browser \u00B7 Esc closes it";
-                it.kind = K_BROWSE; it.a = rest;
-                res.push_back(it);
-            }
-            vector<wstring> bt;
-            for (auto& t : Split(lower(rest), L' ')) if (!t.empty()) bt.push_back(t);
-            for (auto& m : g_webMarks) {
-                wstring hay = lower(m.name + L" " + m.url);
-                bool ok = true;
-                for (auto& t : bt) if (hay.find(t) == wstring::npos) { ok = false; break; }
-                if (!ok) continue;
-                Item it; it.cat = C_WEB; it.group = L"Bookmarks"; it.glyph = 0xE728;
-                it.title = m.name; it.sub = m.url; it.kind = K_BROWSE; it.a = m.url;
-                res.push_back(it);
-            }
-            if (res.empty()) {
-                Item it; it.cat = C_WEB; it.group = L"Browser"; it.glyph = 0xE774;
-                it.title = L"Type a website or search words"; it.sub = L"Then press Enter";
-                res.push_back(it);
-            }
-            return res;
-        }
-    }
     if (sp != wstring::npos && sp > 0) {
         wstring trig = r2.substr(0, sp);
         for (auto& b : g_bangs)
@@ -1370,13 +1286,12 @@ static vector<Item> RunQueryImpl(const wstring& raw) {
         it.title = L"= " + calc; it.sub = L"Calculator \u00B7 Enter copies the result"; it.kind = K_COPY; it.a = calc;
         res.push_back(it);
     }
-    {   // a typed web address: any site works
+    {   // a typed web address: any site works (opens in your default browser)
         wstring url;
         if (LooksLikeAddress(q, url, false)) {
             Item a; a.cat = C_OPEN; a.group = CatName(C_OPEN); a.glyph = DefaultGlyph(C_OPEN);
-            a.title = L"Open " + q; a.sub = L"In the built-in browser"; a.kind = K_BROWSE; a.a = q;
-            Item b = a; b.sub = L"In your default browser"; b.kind = K_OPEN; b.a = url;
-            if (g_urlSystemFirst) { res.push_back(b); res.push_back(a); } else { res.push_back(a); res.push_back(b); }
+            a.title = L"Open " + q; a.sub = L"In your default browser"; a.kind = K_OPEN; a.a = url;
+            res.push_back(a);
         }
     }
     if (q.size() > 2 && (q[1] == L':' || q.rfind(L"\\\\", 0) == 0) && PathFileExistsW(q.c_str())) {
@@ -1526,7 +1441,6 @@ static void Exec(const Item& it) {
         case K_RELOAD: StartAppsThread(); break;
         case K_REINDEX: StartFilesThread(); break;
         case K_CFG: SetConfigValue(it.a, it.b); break;
-        case K_WEBCLEAR: WipeDir(g_dir + L"\\web"); Balloon(L"Quick Palette", L"Browser data cleared.", NIIF_INFO); break;
         case K_TIMER: {
             long secs = _wtol(it.a.c_str());
             UINT id = g_nextTimer++;

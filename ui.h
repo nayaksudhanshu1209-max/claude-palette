@@ -1,5 +1,5 @@
-// ui.h - the palette window, shared drawing helpers, plumbing for the note/browser windows, tray and entry point.
-// Notes live in note.h, the browser in web.h.
+// ui.h - the palette window, shared drawing helpers, plumbing for the note window, tray and entry point.
+// The note window lives in note.h, the settings window in settings.h.
 #pragma once
 
 // ------------------------------------------------------------------ theme
@@ -32,8 +32,14 @@ static ULONGLONG g_animStart = 0;
 static int g_lastSig = -1, g_drag = 0, g_dragY = 0, g_dragScroll = 0;
 static HDC g_bbDC = nullptr; static HBITMAP g_bbBmp = nullptr, g_bbOld = nullptr; static int g_bbW = 0, g_bbH = 0;
 static wchar_t g_uiFace[64] = L"Segoe UI", g_iconFace[64] = L"Segoe MDL2 Assets";
-static const UINT WM_PALETTE_PREFILL = WM_APP + 5;
 static bool g_queryPending = false;
+static LONGLONG g_lastSearchUs = 0;   // how long the last search took
+static LONGLONG NowUs() {
+    static LARGE_INTEGER f = {};
+    if (!f.QuadPart) QueryPerformanceFrequency(&f);
+    LARGE_INTEGER c; QueryPerformanceCounter(&c);
+    return c.QuadPart * 1000000 / f.QuadPart;
+}
 struct QChip { wstring trig, label, ph; COLORREF col; };   // a search "chip": the typed trigger (g, yt, w, f ...) shown as a named pill
 static bool g_chipOn = false;
 static QChip g_qchip;
@@ -42,8 +48,6 @@ static ULONGLONG g_lastCfgCheck = 0;
 
 static void HidePalette();
 static void EnterNote(int idx);
-static void WebOpen(const wstring& text);
-static void WebEnsure();
 static void Balloon(const wchar_t* title, const wchar_t* msg, DWORD icon);
 
 // ------------------------------------------------------------------ helpers
@@ -144,6 +148,7 @@ static int PalW() { return std::min<int>(px(g_width), (int)(g_work.right - g_wor
 static int ContentH() { int h = 0; for (auto& r : g_rows) h += r.header ? HdrH() : ItemH(); return h; }
 static int ListH() { return std::min<int>(ContentH(), px(g_listMax)); }
 static int ListTop() { return SearchH() + 1 + px(4); }
+static int MaxPalH() { return SearchPadV() * 2 + 6 * g_lineH + 1 + px(4) + px(g_listMax) + px(8) + FootH(); }
 static int PalH() { int h = SearchH(); if (!g_rows.empty()) h += 1 + px(4) + ListH() + px(g_showFooter ? 6 : 8) + FootH(); return h; }
 
 static int SelTargetY() {   // window y of the selected row (top), or far off-screen
@@ -161,18 +166,24 @@ static void StartSelAnim() {
     RECT r = { 0, ListTop(), PalW(), ListTop() + ListH() };
     InvalidateRect(g_hwnd, &r, FALSE);
 }
+static bool LowMemory() {
+    MEMORYSTATUSEX ms = { sizeof ms };
+    if (!GlobalMemoryStatusEx(&ms)) return true;
+    return ms.ullAvailPhys < ms.ullTotalPhys * 3 / 10;
+}
 static void FreeBackBuffer() {
     if (!g_bbDC) return;
     SelectObject(g_bbDC, g_bbOld); DeleteObject(g_bbBmp); DeleteDC(g_bbDC);
     g_bbDC = nullptr; g_bbBmp = nullptr; g_bbW = g_bbH = 0;
 }
-static HDC GetBackBuffer(HDC ref, int w, int h) {   // one reusable off-screen bitmap
-    if (g_bbDC && g_bbW == w && g_bbH == h) return g_bbDC;
+static HDC GetBackBuffer(HDC ref, int w, int h) {   // one reusable off-screen bitmap that only ever grows (no re-allocation while the list changes size)
+    if (g_bbDC && g_bbW >= w && g_bbH >= h) return g_bbDC;
+    int nw = std::max<int>(w, g_bbW), nh = std::max<int>(h, g_bbH);
     FreeBackBuffer();
     g_bbDC = CreateCompatibleDC(ref);
-    g_bbBmp = CreateCompatibleBitmap(ref, w, h);
+    g_bbBmp = CreateCompatibleBitmap(ref, nw, nh);
     g_bbOld = (HBITMAP)SelectObject(g_bbDC, g_bbBmp);
-    g_bbW = w; g_bbH = h;
+    g_bbW = nw; g_bbH = nh;
     return g_bbDC;
 }
 
@@ -185,13 +196,16 @@ static void PlaceWindow(int w, int h, bool show) {
     SetWindowPos(g_hwnd, show ? HWND_TOPMOST : nullptr, x, y, w, h, show ? SWP_SHOWWINDOW : (SWP_NOZORDER | SWP_NOACTIVATE));
 }
 
-static int ChipPx() {   // width of the chip pill
+static int ChipPx() {   // width of the chip pill (cached)
+    static wstring lastLabel; static int lastDpi = 0, lastW = 0;
+    if (lastDpi == g_dpi && lastLabel == g_qchip.label) return lastW;
     HDC dc = GetDC(nullptr);
     HGDIOBJ o = SelectObject(dc, g_fHdr);
     SIZE sz = { 0, 0 };
     GetTextExtentPoint32W(dc, g_qchip.label.c_str(), (int)g_qchip.label.size(), &sz);
     SelectObject(dc, o); ReleaseDC(nullptr, dc);
-    return (int)sz.cx + px(22);
+    lastLabel = g_qchip.label; lastDpi = g_dpi; lastW = (int)sz.cx + px(22);
+    return lastW;
 }
 static void LayoutChildren() {
     int eh = g_qLines * g_lineH;
@@ -220,7 +234,9 @@ static void BuildRows() {
 }
 static void Refresh() {
     KillTimer(g_hwnd, T_QUERY); g_queryPending = false;
+    LONGLONG t0 = NowUs();
     g_results = RunQuery(g_query);
+    g_lastSearchUs = NowUs() - t0;
     BuildRows();
     g_sel = g_results.empty() ? -1 : 0;
     g_hover = -1; g_scroll = 0;
@@ -268,7 +284,6 @@ static void RunSelected() {
     if (g_sel < 0 || g_sel >= (int)g_results.size()) return;
     Item it = g_results[g_sel];
     if (it.kind == K_SETTINGS) { OpenSettingsWindow(); HidePalette(); return; }
-    if (it.kind == K_BROWSE) { WebOpen(it.a); HidePalette(); return; }   // open first (we still own the foreground), then close the palette
     if (it.kind == K_NOTE) {
         for (size_t i = 0; i < g_notes.size(); i++)
             if (_wcsicmp(g_notes[i].trig.c_str(), it.a.c_str()) == 0) { EnterNote((int)i); HidePalette(); return; }
@@ -289,13 +304,12 @@ static void HideIndex(int i) {
 }
 
 // ------------------------------------------------------------------ search-box chips
-// Typing "g ", "yt ", "w " or "f " turns the trigger into a named chip (Google, YouTube, Browser, Files ...).
+// Typing "g ", "yt ", "w " or "f " turns the trigger into a named chip (Google, YouTube, Wikipedia, Files ...).
 // Backspace at the start of the box (or a click on the chip) removes it and the palette is normal again.
 static bool FindChipFor(const wstring& word, QChip& out) {
     wstring w = lower(word);
     if (w.empty()) return false;
     for (auto& n : g_notes) if (lower(n.trig) == w) return false;   // notes open straight away instead
-    if (!g_webTrigger.empty() && w == lower(g_webTrigger)) { out = QChip{ g_webTrigger, L"Browser", L"Type a website or search words", Accent(C_WEB) }; return true; }
     if (w == lower(g_fileTrigger)) { out = QChip{ g_fileTrigger, L"Files", L"Search your files", Accent(C_FILE) }; return true; }
     for (auto& b : g_bangs)
         if (lower(b.trig) == w) { out = QChip{ b.trig, b.name, L"Search " + b.name, Accent(C_BANG) }; return true; }
@@ -313,14 +327,15 @@ static void QueryTextChanged() {   // the box text is final: update height and s
     bool changed = lines != g_qLines;
     g_qLines = lines;
     if (changed) { ApplyLayout(); SendMessageW(g_hQuery, EM_LINESCROLL, 0, -100); }
+    if (!heavy && g_lastSearchUs < 3000) { Refresh(); return; }   // quick search: answer at once
     g_queryPending = true;
-    SetTimer(g_hwnd, T_QUERY, heavy ? 45 : 22, nullptr);   // results follow a moment after the last keystroke: typing never waits for a search
+    LONGLONG ms = g_lastSearchUs / 1000;                       // slower search: wait a little so typing never stutters
+    SetTimer(g_hwnd, T_QUERY, (UINT)(heavy ? std::max<LONGLONG>(35, ms * 3) : std::min<LONGLONG>(60, std::max<LONGLONG>(15, ms * 2))), nullptr);
 }
 static void SetChip(const QChip& c) {
     g_qchip = c; g_chipOn = true;
     g_lastSig = -1;
     ApplyLayout();
-    if (!g_webTrigger.empty() && lower(c.trig) == lower(g_webTrigger)) WebEnsure();   // "w ": start the browser engine in the background now
 }
 static void ClearChip() {
     g_chipOn = false;
@@ -527,8 +542,8 @@ static void DrawPalette(HDC dc, int W, int H) {
     }
 }
 
-// ------------------------------------------------------------------ standalone windows (notes, browser): borderless, no title bar
-// Normal top-level windows (taskbar button, not always-on-top). Esc / Ctrl+W close them; focus loss does not.
+// ------------------------------------------------------------------ standalone note window: borderless, no title bar
+// A normal top-level window (taskbar button, not always-on-top). Esc / Ctrl+W close it; focus loss does not.
 static const wchar_t* kToolClass = L"QuickPaletteTool";
 
 static void EnsureDpiFor(HWND h) {
@@ -597,17 +612,23 @@ static HWND MakeToolWindow(HWND* slot, const wchar_t* title, int w96, int h96) {
 }
 
 #include "note.h"
-#include "web.h"
 #include "settings.h"
 
 static LRESULT CALLBACK ToolProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     if (h == g_nw) return NoteProc(h, msg, wp, lp);
-    if (h == g_ww) return WebProc(h, msg, wp, lp);
     return DefWindowProcW(h, msg, wp, lp);
 }
 
 // ================================================================== show / hide / tray / window
 static void ForceForeground(HWND h) { SetForegroundWindow(h); BringWindowToTop(h); SetFocus(h); }
+
+static bool g_layered = true;
+static void SetLayeredMode(bool on) {   // a plain window is cheaper for the compositor when there is no fade
+    if (on == g_layered) return;
+    LONG_PTR ex = GetWindowLongPtrW(g_hwnd, GWL_EXSTYLE);
+    SetWindowLongPtrW(g_hwnd, GWL_EXSTYLE, on ? (ex | WS_EX_LAYERED) : (ex & ~(LONG_PTR)WS_EX_LAYERED));
+    g_layered = on;
+}
 
 static void ShowPalette() {
     if (IsWindowVisible(g_hwnd)) return;
@@ -644,17 +665,12 @@ static void ShowPalette() {
     g_lastSig = -1;
     Refresh();
     KillTimer(g_hwnd, T_ANIM);
+    SetLayeredMode(g_animations);
     if (g_animations) { SetLayeredWindowAttributes(g_hwnd, 0, 0, LWA_ALPHA); g_animStart = GetTickCount64(); }
-    else SetLayeredWindowAttributes(g_hwnd, 0, 255, LWA_ALPHA);
     PlaceWindow(w, PalH(), true);
-    if (g_animations) SetTimer(g_hwnd, T_ANIM, 15, nullptr);   // quick fade-in
+    if (g_animations) SetTimer(g_hwnd, T_ANIM, 12, nullptr);   // very short fade-in
     ForceForeground(g_hwnd);
     SetFocus(g_hQuery);
-}
-static void ShowPaletteWithChip(const wstring& trig) {   // palette with a chip already in place (e.g. from the browser)
-    ShowPalette();
-    QChip c;
-    if (FindChipFor(trig, c)) { SetChip(c); ComposeQuery(L""); Refresh(); }
 }
 
 static void HidePalette() {
@@ -662,8 +678,8 @@ static void HidePalette() {
     KillTimer(g_hwnd, T_QUERY); KillTimer(g_hwnd, T_ANIM); KillTimer(g_hwnd, T_SEL);
     ShowWindow(g_hwnd, SW_HIDE);
     // memory is given back only after a long idle (trimming right away would make the next open slower on old PCs)
-    SetTimer(g_hwnd, T_TRIM, 120000, nullptr);
-    SetTimer(g_hwnd, T_FREE, 180000, nullptr);
+    SetTimer(g_hwnd, T_TRIM, 600000, nullptr);
+    SetTimer(g_hwnd, T_FREE, 120000, nullptr);
 }
 
 static void AddTray() {
@@ -705,12 +721,9 @@ static void TrayMenu() {
 static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_HOTKEY:
-            if (IsWindowVisible(h)) HidePalette();
-            else if (g_ww && g_webShown && !g_webTrigger.empty() && GetForegroundWindow() == g_ww) ShowPaletteWithChip(g_webTrigger);   // browser focused: palette starts as a web search
-            else ShowPalette();
+            if (IsWindowVisible(h)) HidePalette(); else ShowPalette();
             return 0;
         case WM_SHOWME: ShowPalette(); return 0;
-        case WM_PALETTE_PREFILL: ShowPaletteWithChip(g_webTrigger); return 0;
         case WM_APPS_READY: {
             auto* v = (vector<AppEntry>*)lp;
             g_apps = std::move(*v); delete v;
@@ -722,6 +735,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             auto* p = (FilePool*)lp;
             g_files = std::move(*p); delete p;
             g_filesLoaded = true;
+            ResetFileCandidates();
             return 0;
         }
         case WM_TRAY:
@@ -744,15 +758,14 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 ULONGLONG n = ((ULONGLONG)now.dwHighDateTime << 32) | now.dwLowDateTime, s = Stamp(g_appsPath);
                 if (s == 0 || n - s > 864000000000ULL) StartAppsThread();   // older than 24h
                 if (!FilesCacheFresh()) StartFilesThread();
-                if (g_webPrivate) SetTimer(h, T_WIPE, 3000, nullptr);       // clean up leftover browser data from last time
             } else if (wp == T_TRIM) {
                 KillTimer(h, T_TRIM);
-                if (!IsWindowVisible(h)) { FreeBackBuffer(); SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1); }
+                if (!IsWindowVisible(h) && LowMemory()) { FreeBackBuffer(); SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1); }
             } else if (wp == T_FREE) {
                 KillTimer(h, T_FREE);
                 if (!IsWindowVisible(h)) FreeFiles();
             } else if (wp == T_ANIM) {
-                double t = std::min(1.0, (double)(GetTickCount64() - g_animStart) / 110.0);
+                double t = std::min(1.0, (double)(GetTickCount64() - g_animStart) / 50.0);
                 double e = 1.0 - (1.0 - t) * (1.0 - t);
                 SetLayeredWindowAttributes(h, 0, (BYTE)(255.0 * e), LWA_ALPHA);
                 if (t >= 1.0) KillTimer(h, T_ANIM);
@@ -766,12 +779,6 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 SaveUsage();
             } else if (wp == T_QUERY) {
                 Refresh();
-            } else if (wp == T_WEBFREE) {
-                KillTimer(h, T_WEBFREE);
-                WebFreeIfIdle();
-            } else if (wp == T_WIPE) {
-                KillTimer(h, T_WIPE);
-                if (!g_ww && g_webPrivate) WipeDir(g_dir + L"\\web");
             } else if (wp >= 100) {   // user timers / reminders
                 KillTimer(h, (UINT_PTR)wp);
                 for (size_t i = 0; i < g_timers.size(); i++)
@@ -794,7 +801,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             PAINTSTRUCT ps;
             HDC dc = BeginPaint(h, &ps);
             RECT rc; GetClientRect(h, &rc);
-            HDC m = GetBackBuffer(dc, rc.right, rc.bottom);
+            HDC m = GetBackBuffer(dc, rc.right, std::max<int>(rc.bottom, MaxPalH()));
             DrawPalette(m, rc.right, rc.bottom);
             BitBlt(dc, 0, 0, rc.right, rc.bottom, m, 0, 0, SRCCOPY);
             EndPaint(h, &ps);
@@ -823,7 +830,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             int i = HitTest(y);
-            if (i != g_hover) { g_hover = i; InvalidateRect(h, nullptr, FALSE); }
+            if (i != g_hover) { g_hover = i; RECT lr = { 0, ListTop(), PalW(), ListTop() + ListH() }; InvalidateRect(h, &lr, FALSE); }
             return 0;
         }
         case WM_MOUSELEAVE:
@@ -869,7 +876,6 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_DESTROY:
             SaveNote();
-            if (g_ww) DestroyWindow(g_ww);
             if (g_nw) DestroyWindow(g_nw);
             Shell_NotifyIconW(NIM_DELETE, &g_nid);
             UnregisterHotKey(h, 1);
@@ -931,7 +937,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int) {
     wc.lpszClassName = kClass;
     RegisterClassExW(&wc);
 
-    WNDCLASSEXW tc = { sizeof tc };   // class for the note / browser windows
+    WNDCLASSEXW tc = { sizeof tc };   // class for the note window
     tc.style = CS_HREDRAW | CS_VREDRAW;
     tc.lpfnWndProc = ToolProc;
     tc.hInstance = inst;
